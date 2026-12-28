@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Lightbulb
-import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -84,9 +82,9 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab(val title: String, val icon: ImageVector) {
     HOME("Главная", Icons.Filled.Home),
-    EFFECTS("Эффекты", Icons.Filled.Lightbulb),
+    EFFECTS("Эффекты", LampIcons.Lightbulb),
     DRAW("Рисование", Icons.Filled.Edit),
-    MORE("Ещё", Icons.Filled.MoreHoriz),
+    MORE("Ещё", LampIcons.MoreHoriz),
 }
 
 @Composable

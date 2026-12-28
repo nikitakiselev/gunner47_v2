@@ -28,10 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -93,7 +91,7 @@ fun ConnectionPill(vm: AppViewModel) {
 private fun StarButton(active: Boolean, onClick: () -> Unit) {
     IconButton(onClick = onClick) {
         Icon(
-            if (active) Icons.Filled.Star else Icons.Filled.StarBorder,
+            if (active) Icons.Filled.Star else LampIcons.StarBorder,
             contentDescription = if (active) "Убрать из избранного" else "В избранное",
             tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
