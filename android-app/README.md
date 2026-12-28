@@ -69,7 +69,7 @@ java -cp "emulator/build/install/emulator/lib/*" lamp.emulator.MainKt \
 ## Благодарности
 
 - [nikitakiselev/gunner47_v2](https://github.com/nikitakiselev/gunner47_v2) — прошивка и таблица эффектов.
-- [FastLED](https://github.com/FastLED/FastLED) — примитивы, по которым сверялся предпоказ.
+- [FastLED](https://github.com/FastLED/FastLED) — портированные примитивы и палитры предпоказа (Copyright (c) 2013 FastLED, MIT); [уведомление и полный текст лицензии](core/NOTICE).
 
 ## Лицензия
 

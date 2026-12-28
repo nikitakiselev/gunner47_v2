@@ -20,6 +20,13 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
+tasks.processResources {
+    from("NOTICE") {
+        into("META-INF")
+        rename { "NOTICE-FastLED" }
+    }
+}
+
 tasks.test {
     useJUnit()
     maxHeapSize = "1g"
