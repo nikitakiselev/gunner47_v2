@@ -158,16 +158,24 @@ fun ToggleRow(title: String, subtitle: String? = null, checked: Boolean, onChang
 @Composable
 fun ActionButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, primary: Boolean = false) {
     val cs = MaterialTheme.colorScheme
+    // A disabled button must look disabled: otherwise an unavailable primary action reads as tappable.
+    val bg = if (enabled && primary) cs.primary else cs.surfaceVariant
+    val border = if (enabled && primary) cs.primary else cs.outlineVariant
+    val fg = when {
+        !enabled -> cs.onSurface.copy(alpha = 0.38f)
+        primary -> cs.onPrimary
+        else -> cs.onSurface
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(if (primary) cs.primary else cs.surfaceVariant)
-            .border(0.5.dp, if (primary) cs.primary else cs.outlineVariant, RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(0.5.dp, border, RoundedCornerShape(12.dp))
             .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (primary) cs.onPrimary else cs.onSurface)
+        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = fg)
     }
 }
 
