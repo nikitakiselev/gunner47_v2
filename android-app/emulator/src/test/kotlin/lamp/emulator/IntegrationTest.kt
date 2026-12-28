@@ -3,7 +3,7 @@ package lamp.emulator
 import lamp.core.control.ConnectionState
 import lamp.core.control.LampController
 import lamp.core.control.LampState
-import lamp.core.emulator.Defaults
+import lamp.core.catalog.Defaults
 import lamp.core.emulator.LampEmulatorServer
 import lamp.core.emulator.LampStateMachine
 import lamp.core.protocol.Commands

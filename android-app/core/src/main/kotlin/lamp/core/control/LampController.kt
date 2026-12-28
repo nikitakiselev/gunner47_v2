@@ -1,6 +1,6 @@
 package lamp.core.control
 
-import lamp.core.emulator.Defaults
+import lamp.core.catalog.Defaults
 import lamp.core.protocol.AlarmsState
 import lamp.core.protocol.CommandGuard
 import lamp.core.protocol.Commands

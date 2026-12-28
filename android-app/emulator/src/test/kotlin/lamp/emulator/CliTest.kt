@@ -1,6 +1,6 @@
 package lamp.emulator
 
-import lamp.core.emulator.Defaults
+import lamp.core.catalog.Defaults
 import lamp.core.emulator.EmulatorLogEntry
 import lamp.core.emulator.LampStateMachine
 import org.junit.Assert.assertEquals

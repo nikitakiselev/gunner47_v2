@@ -18,6 +18,7 @@ kotlin {
 
 dependencies {
     implementation(project(":core"))
+    implementation(project(":emulator-model"))
     testImplementation("junit:junit:4.13.2")
 }
 

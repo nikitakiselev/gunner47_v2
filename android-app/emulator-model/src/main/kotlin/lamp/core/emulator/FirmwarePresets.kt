@@ -1,5 +1,6 @@
 package lamp.core.emulator
 
+import lamp.core.catalog.Defaults
 import lamp.core.protocol.EffectSetting
 import java.util.Random
 

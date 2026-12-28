@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "firelamp"
-include(":core", ":emulator", ":app")
+include(":core", ":emulator-model", ":emulator", ":app")

@@ -1,6 +1,6 @@
 package lamp.core
 
-import lamp.core.emulator.Defaults
+import lamp.core.catalog.Defaults
 import lamp.core.emulator.LampStateMachine
 import lamp.core.protocol.ColorOrder
 import lamp.core.protocol.CommandGuard

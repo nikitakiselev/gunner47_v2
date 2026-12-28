@@ -14,7 +14,7 @@ import lamp.core.catalog.EffectSpec
 import lamp.core.control.ConnectionState
 import lamp.core.control.LampController
 import lamp.core.control.LampState
-import lamp.core.emulator.Defaults
+import lamp.core.catalog.Defaults
 import lamp.core.protocol.ColorOrder
 import lamp.core.protocol.Commands
 import lamp.core.protocol.DiscoveredLamp
