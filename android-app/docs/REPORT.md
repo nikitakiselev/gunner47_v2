@@ -31,7 +31,7 @@
 ./gradlew --offline --no-daemon --rerun-tasks :core:test :emulator:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :emulator:installDist
 ```
 
-- Добавлены Gradle Wrapper и workflow GitHub Actions (Ubuntu, JDK 21, Android SDK 35). Удалённый запуск CI и первая загрузка Wrapper без кэша не проверены этой локальной сборкой.
+- Добавлены Gradle Wrapper и workflow GitHub Actions (Ubuntu, JDK 21, Android SDK 35). CI проверен на форке: прогон зелёный (сборка и тесты 2м37с, `BUILD SUCCESSFUL`), первая загрузка Wrapper без кэша на локальной машине не проверялась. В workflow `android-actions/setup-android@v4` (в v3 ставится удалённый пакет `tools`), `actions/checkout@v7`, `actions/setup-java@v6`.
 - Модель лампы и сервер UDP вынесены в JVM-модуль `emulator-model`, который не входит в APK. В DEX до минификации число классов из пакета `lamp.core.emulator` снизилось с 14 до 0.
 - Расширенный набор Material Icons заменён на базовый набор и три локальных вектора. До минификации число классов иконок снизилось с 11 400 до 294; размер неподписанного Release APK без R8 — с 11 000 539 до 6 826 263 байт.
 - Включены R8 и удаление неиспользуемых ресурсов в release. Проверенный неподписанный APK: 1 291 717 байт, 2 762 определённых класса DEX. SHA-256: `a8af6404940eb0df86ea104c14f37d51d85d2aedee4a6bca86444ef6971e27d1`.
