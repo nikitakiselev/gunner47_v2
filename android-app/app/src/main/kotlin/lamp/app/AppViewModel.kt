@@ -20,7 +20,6 @@ import lamp.core.protocol.Commands
 import lamp.core.protocol.DiscoveredLamp
 import lamp.core.protocol.EffectSetting
 import lamp.core.protocol.FavoritesState
-import lamp.core.protocol.ForbiddenCommandException
 import lamp.core.protocol.Protocol
 import lamp.core.queue.CommandQueue
 import lamp.core.transport.UdpLampTransport
@@ -37,6 +36,8 @@ data class DrawingDoc(
 )
 
 data class SavedDrawing(val id: Long, val name: String, val pixels: List<Int>)
+
+internal const val MAX_PREVIEW_CHARS = 120
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("lamp_prefs", Context.MODE_PRIVATE)
@@ -70,7 +71,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var favoriteReadRevision by mutableStateOf(0L)
         private set
     private lateinit var stream: DrawingStream
-    var confirmedTickerText by mutableStateOf<String?>(null)
+    var pendingDrawingExits by mutableStateOf(emptySet<String>())
         private set
     var uploadProgress by mutableStateOf<Int?>(null)
         private set
@@ -101,8 +102,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val randomInCycleState = mutableStateOf(true)
     val randomInCycle: Boolean get() = randomInCycleState.value
     var tickerText by mutableStateOf("Привет")
-    var textWarningShown by mutableStateOf(false)
-        private set
+    val previewTickerText: String? get() = tickerText.take(MAX_PREVIEW_CHARS).ifBlank { null }
 
     // ---- drawing ----
     var drawing by mutableStateOf(DrawingDoc())
@@ -119,22 +119,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         loadPrefs()
-        queue = CommandQueue { text ->
-            val h = host
-            if (h != null) {
-                val p = port
-                sender.execute {
-                    runCatching { transport.send(text, h, p) }.onFailure {
-                        main.post { if (host == h && port == p) showMessage("Не удалось отправить команду. Проверьте адрес и соединение с лампой") }
-                    }
-                }
-            }
-        }
+        queue = CommandQueue(deferredSend = true, send = ::sendQueued)
         controller = LampController(
             queue = queue,
             post = { block -> if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block) },
             tzOffsetSeconds = { TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L },
         )
+        val exits = DrawingExitJournal(prefs.getStringSet("drawing_exits", emptySet()).orEmpty()) { next ->
+            prefs.edit().putStringSet("drawing_exits", next.toSet()).commit()
+        }
+        pendingDrawingExits = exits.entries
         stream = DrawingStream(
             send = { cmd, label, reply ->
                 controller.sendEchoCommand(cmd, label, onFailureMessage = "",
@@ -148,11 +142,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             },
             failed = ::showMessage,
             activeChanged = { drawingActive = it },
+            journal = exits, pendingChanged = { pendingDrawingExits = it },
         )
         controller.addListener { s ->
+            val wasOnline = lamp.connection == ConnectionState.ONLINE
             lamp = s
             val ep = endpoint
             if (ep != null && s.host == ep.ip && s.port == ep.port && s.connection == ConnectionState.ONLINE) {
+                if (!wasOnline) stream.retryOff()
                 if (persistedEndpoint != ep) {
                     prefs.edit().putString("host", ep.ip).putInt("port", ep.port).apply()
                     persistedEndpoint = ep
@@ -172,6 +169,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedHost = prefs.getString("host", null)
         if (!savedHost.isNullOrBlank()) {
             connectTo(savedHost, prefs.getInt("port", Protocol.UDP_PORT))
+        }
+    }
+
+    /** Capture the endpoint on the controller thread; revoke deferred sends at the socket boundary. */
+    private fun sendQueued(text: String) {
+        val ticket = queue.dispatchTicket ?: return
+        // This state and the ticket share the controller lock, unlike the UI's endpoint selection.
+        val link = controller.state
+        val address = link.host ?: return
+        val port = link.port
+        sender.execute {
+            try {
+                controller.dispatchIfCurrent(ticket) { transport.send(text, address, port) }
+            } catch (e: Exception) {
+                main.post {
+                    if (host == address && this.port == port)
+                        showMessage("Не удалось отправить команду. Проверьте адрес и соединение с лампой")
+                }
+            }
         }
     }
 
@@ -214,7 +230,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cycleSaveRunning = prefs.getBoolean("cycleSave", false)
         randomInCycleState.value = prefs.getBoolean("randomInCycle", true)
         tickerText = prefs.getString("tickerText", "Привет")!!
-        textWarningShown = prefs.getBoolean("textWarningShown", false)
         savedDrawings = prefs.getString("drawings", "")!!.split(';').mapNotNull { part ->
             val p = part.split('|')
             if (p.size == 3) {
@@ -253,25 +268,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val ep = LampEndpoint.parse(ip, p)
         if (ep == null) { showMessage("Введите IPv4-адрес лампы и порт от 1 до 65535, если он указан"); return }
         stream.beforeSwitch {
-            stream.forgetEndpoint()
+            stream.bindEndpoint(ep.key)
             endpoint = ep
             host = ep.ip
             port = ep.port
             restoreStars(ep)
             val legacy = if (ep.port == Protocol.UDP_PORT) prefs.getString("order_${ep.ip}", "RBG") else "RBG"
             colorOrder = if (prefs.getString("order_${ep.key}", legacy) == "RGB") ColorOrder.RGB else ColorOrder.RBG
-            confirmedTickerText = prefs.getString("ticker_${ep.key}", null)
             randomInCycleState.value = prefs.getBoolean("random_${ep.key}", true)
             controller.connect(ep.ip, ep.port)
-            controller.sendEchoCommand(Commands.drawOff(), "DRAWOFF_INIT", onFailureMessage = "Лампа не подтвердила выход из рисования")
+            stream.onConnect()
         }
     }
 
     fun disconnectLamp() {
         stream.beforeSwitch {
-            stream.forgetEndpoint()
+            stream.bindEndpoint(null)
             controller.disconnect()
-            endpoint = null; host = null; confirmedTickerText = null
+            endpoint = null; host = null
             restoreStars(null)
         }
     }
@@ -415,28 +429,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (ep == endpoint) {
                 randomInCycleState.value = v
                 save("random_${ep.key}", v)
-            }
-        }
-    }
-
-    fun markTextWarningShown() { textWarningShown = true; save("textWarningShown", true) }
-
-    fun sendTickerText() {
-        try {
-            Commands.text(tickerText)
-        } catch (e: ForbiddenCommandException) {
-            showMessage(e.message ?: "Такой текст отправить нельзя")
-            return
-        }
-        val ep = endpoint
-        if (ep == null || !isOnline()) { showMessage("Сначала подключитесь к лампе"); return }
-        val text = tickerText
-        save("tickerText", text)
-        controller.sendText(text) {
-            if (ep == endpoint) {
-                confirmedTickerText = text
-                save("ticker_${ep.key}", text)
-                controller.selectEffect(86)
             }
         }
     }

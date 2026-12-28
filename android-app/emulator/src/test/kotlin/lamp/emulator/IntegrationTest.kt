@@ -330,14 +330,16 @@ class IntegrationTest {
             c.resetEffectToDefaults()
             c.randomSettings()
             c.setButtonEnabled(false)
-            c.sendText("Привет")
+            val tickerTextBefore = h.machine.text
+            val tickerAccepted = AtomicBoolean(false)
+            c.sendText("Привет") { tickerAccepted.set(true) }
             c.sendEchoCommand(Commands.drawOn(), "DRAWON", onFailureMessage = "")
             c.sendEchoCommand(Commands.pixel(3, 4), "DRW", onFailureMessage = "")
             c.sendEchoCommand(Commands.drawOff(), "DRAWOFF", onFailureMessage = "")
 
             h.waitUntil(8000, "full session processed") {
                 h.queue.isIdle && h.machine.on && !h.machine.buttonEnabled &&
-                    h.machine.text == "Привет" && h.machine.canvas[4][3][0] == 255 &&
+                    h.machine.canvas[4][3][0] == 255 &&
                     !h.machine.painting && h.latest.allSettings.size == Protocol.EFFECT_COUNT &&
                     h.latest.alarms != null && h.latest.timer != null && h.latest.favorites != null
             }
@@ -345,7 +347,10 @@ class IntegrationTest {
             assertTrue(h.sent.any { it.startsWith("SETS2") })
             assertTrue(h.sent.contains("RND_0"))
             assertTrue(h.sent.contains("RND_1"))
-            assertTrue(h.sent.any { it.startsWith("TXT-Привет") })
+            // The default firmware cannot safely accept text, even if it fits the byte limit.
+            assertEquals("ticker must stay unchanged", tickerTextBefore, h.machine.text)
+            assertFalse("no TXT packet may reach the transport", h.sent.any { it.startsWith("TXT-") })
+            assertFalse("a blocked send must not be acknowledged", tickerAccepted.get())
             assertTrue("expected a real command log, got ${h.sent.size}", h.sent.size >= 15)
             val forbidden = h.sent.filter { it.startsWith("LIST3") || it.startsWith("GBR") }
             assertTrue("forbidden commands were sent: $forbidden", forbidden.isEmpty())

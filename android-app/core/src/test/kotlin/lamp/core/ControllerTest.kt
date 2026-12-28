@@ -289,9 +289,15 @@ class ControllerTest {
         assertTrue(!c.state.buttonEnabled)
         assertTrue(!lamp.machine.buttonEnabled)
 
-        c.sendText("Привет")
+        // v2.87in1 does not have writable ticker storage, even for a short string.
+        val previousText = lamp.machine.text
+        val wireBeforeText = lamp.sent.size
+        var accepted = false
+        c.sendText("Привет") { accepted = true }
         lamp.advanceBy(100)
-        assertEquals("Привет", lamp.machine.text)
+        assertEquals(previousText, lamp.machine.text)
+        assertEquals(wireBeforeText, lamp.sent.size)
+        assertTrue(!accepted)
         // service prefixes never reach the lamp
         val sentBefore = lamp.sent.size
         c.sendText("alarm4=07:00")

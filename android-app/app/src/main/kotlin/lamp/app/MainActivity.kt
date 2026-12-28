@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -119,6 +121,12 @@ private fun LampApp(vm: AppViewModel, foreground: Boolean) {
 
     Scaffold(
         snackbarHost = { SnackbarHost(snack) },
+        topBar = {
+            if (vm.pendingDrawingExits.isNotEmpty()) {
+                Text("Выход из рисования не подтверждён. Ламп: ${vm.pendingDrawingExits.size}. Адреса в разделе «Ещё».",
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(12.dp), color = MaterialTheme.colorScheme.error)
+            }
+        },
         bottomBar = {
             if (openEffect < 0) {
                 val cs = MaterialTheme.colorScheme

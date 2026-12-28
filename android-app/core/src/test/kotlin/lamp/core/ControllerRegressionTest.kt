@@ -43,7 +43,9 @@ class ControllerRegressionTest {
         c.commitSpeed()
         h.advanceBy(100)
         assertEquals("SPD91", h.sent.last().second)
-        for (s in listOf("CURR 0 9 91 26", status, "CURR 1 9 91 26 0 1 0 0 1")) c.onPacket(s)
+        // A valid foreign effect is now authoritative (see EffectOwnershipReviewTest).
+        // Malformed foreign/same-ID status and a valid same-ID wrong speed still cannot ACK.
+        for (s in listOf("CURR 0 9 91 26", status, "CURR 1 9 91 26 0 1 0 ? 1")) c.onPacket(s)
         h.advanceBy(600)
         assertEquals(2, h.sent.count { it.second == "SPD91" })
         assertEquals(91, h.machine.modes[0].speed)

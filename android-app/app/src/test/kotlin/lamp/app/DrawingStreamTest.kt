@@ -14,8 +14,9 @@ class DrawingStreamTest {
     private val progress = mutableListOf<Int>()
     private var opened = false
     private var drops = 0
+    private fun journal() = DrawingExitJournal(emptySet()) { true }
     private val stream = DrawingStream({ _, label, ack -> sent.add(label); packets.addLast(ack) },
-        { drops++ }, { ack -> sent.add("OFF"); packets.addLast(ack) }, { errors.add(it) }, { opened = it })
+        { drops++ }, { ack -> sent.add("OFF"); packets.addLast(ack) }, { errors.add(it) }, { opened = it }, journal()).also { it.bindEndpoint("lamp:8888") }
     private fun reply(ok: Boolean = true) = packets.removeFirst()(ok)
     private fun open() { stream.enter(); reply(); assertTrue(opened) }
     private fun frame(points: List<DrawingStream.Pixel>, clear: Boolean = true) =
@@ -117,7 +118,7 @@ class DrawingStreamTest {
     @Test fun calibrationRestoresOnlyNineLocalPixelsIncludingBlackWithoutClearingOtherCells() {
         val cmds = mutableListOf<String>()
         val wire = ArrayDeque<(Boolean) -> Unit>()
-        val painter = DrawingStream({ cmd,_,ack -> cmds+=cmd;wire+=ack },{},{},{},{})
+        val painter = DrawingStream({ cmd,_,ack -> cmds+=cmd;wire+=ack },{},{},{},{},journal()).also { it.bindEndpoint("lamp:8888") }
         painter.enter(); wire.removeFirst()(true)
         val document = List(256) { if (it == 6*16+6) 0xC0FFEE else 0 }
         assertTrue(painter.restoreCenter(document, order) { results.add(it) })

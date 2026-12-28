@@ -141,12 +141,12 @@ fun HomeScreen(vm: AppViewModel, onOpenEffect: (Int) -> Unit, onGoEffects: () ->
                 scale = lamp.effect.scale,
                 brightness = lamp.effect.brightness,
                 on = lamp.on,
-                tickerText = vm.confirmedTickerText,
+                tickerText = vm.previewTickerText,
                 lampTime = vm.lamp.lampTime.takeIf { vm.lamp.connection == ConnectionState.ONLINE },
                 lampTimeReceivedAtMs = vm.lamp.lampTimeReceivedAtMs,
                 modifier = Modifier.fillMaxWidth().aspectRatio(1f),
             )
-            if (currentId == 86 && vm.confirmedTickerText == null) Text("Пример строки", fontSize = 13.sp, color = cs.onSurfaceVariant)
+            if (currentId == 86) Text("Пример строки", fontSize = 13.sp, color = cs.onSurfaceVariant)
             Spacer(Modifier.height(12.dp))
 
             Column(
@@ -294,13 +294,13 @@ private fun EffectCard(vm: AppViewModel, card: CardSpec, onOpenEffect: (Int) -> 
             on = true,
             modifier = Modifier.size(76.dp),
             thumbnail = true,
-            tickerText = vm.confirmedTickerText,
+            tickerText = vm.previewTickerText,
             lampTime = vm.lamp.lampTime.takeIf { vm.lamp.connection == ConnectionState.ONLINE },
             lampTimeReceivedAtMs = vm.lamp.lampTimeReceivedAtMs,
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            if (currentId == 86 && vm.confirmedTickerText == null) Text("Пример строки", fontSize = 12.sp, color = cs.onSurfaceVariant)
+            if (currentId == 86) Text("Пример строки", fontSize = 12.sp, color = cs.onSurfaceVariant)
             Text(card.title, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
             if (card.effectIds.size > 1) {
                 Spacer(Modifier.height(6.dp))
@@ -383,7 +383,7 @@ fun EffectDetailScreen(vm: AppViewModel, effectId: Int, onBack: () -> Unit, onOp
                     scale = encoded[1],
                     brightness = brightness,
                     on = !active || lamp.on,
-                    tickerText = vm.confirmedTickerText,
+                    tickerText = vm.previewTickerText,
                     lampTime = vm.lamp.lampTime.takeIf { vm.lamp.connection == ConnectionState.ONLINE },
                     lampTimeReceivedAtMs = vm.lamp.lampTimeReceivedAtMs,
                     modifier = Modifier.fillMaxSize(),
@@ -400,7 +400,7 @@ fun EffectDetailScreen(vm: AppViewModel, effectId: Int, onBack: () -> Unit, onOp
                 }
             }
             Spacer(Modifier.height(8.dp))
-            if (effectId == 86 && vm.confirmedTickerText == null) Text("Пример строки", fontSize = 13.sp, color = cs.onSurfaceVariant)
+            if (effectId == 86) Text("Пример строки", fontSize = 13.sp, color = cs.onSurfaceVariant)
             if (spec.description.isNotEmpty()) {
                 Text(spec.description, fontSize = 14.sp, color = cs.onSurfaceVariant)
             }

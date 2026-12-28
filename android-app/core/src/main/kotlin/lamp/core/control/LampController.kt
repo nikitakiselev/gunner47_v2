@@ -2,6 +2,7 @@ package lamp.core.control
 
 import lamp.core.emulator.Defaults
 import lamp.core.protocol.AlarmsState
+import lamp.core.protocol.CommandGuard
 import lamp.core.protocol.Commands
 import lamp.core.protocol.EffectSetting
 import lamp.core.protocol.FavoritesState
@@ -9,6 +10,7 @@ import lamp.core.protocol.LampCurrent
 import lamp.core.protocol.Protocol
 import lamp.core.protocol.TimerState
 import lamp.core.queue.CommandQueue
+import lamp.core.queue.EffectOwner
 import lamp.core.queue.Expectation
 import lamp.core.queue.LampCommand
 
@@ -30,12 +32,13 @@ data class LampState(
     val alarms: AlarmsState? = null,
     val timer: TimerState? = null,
     val favorites: FavoritesState? = null,
+    val confirmedPowerOn: Boolean? = null,
 )
 
 /**
  * Lamp state + command orchestration.
  * Key rule (§4): local state is the UI source of truth; only the field the user touches is sent;
- * while a slider is held and for 1.5 s after release incoming CURR never moves any slider of that effect.
+ * an edited field is protected during its gesture, pending write and 1.5 s after release.
  */
 class LampController(
     private val queue: CommandQueue,
@@ -55,24 +58,42 @@ class LampController(
     private val lock = Any()
     private val listeners = ArrayList<(LampState) -> Unit>()
 
-    private var dragging = false
-    private var lockUntil = 0L
+    private enum class Field { BRI, SPD, SCA }
+
+    /** One gesture and at most one outstanding write per field. An older ACK never consumes a newer edit. */
+    private class Edit {
+        var held = false
+        var holdUntil = 0L
+        var pending = false
+        var sent: Int? = null
+        var failedWhileHeld: Int? = null
+        fun protected(now: Long) = held || pending || sent != null || now < holdUntil
+    }
+
+    private val edits = Field.entries.associateWith { Edit() }.toMutableMap()
+    private var generation = 0L
+    private val owner get() = EffectOwner(state.currentEffectId, generation)
+    private var pendingPowerWrites = 0
+
+    // v2.87in1 writes TXT into an unsafe firmware buffer; there is no supported enabled profile.
+    val textTickerSafe: Boolean get() = false
+
+    /** Serialize revocation against the short physical UDP send, not merely executor submission. */
+    fun dispatchIfCurrent(ticket: CommandQueue.DispatchTicket, send: () -> Unit): Boolean =
+        synchronized(lock) { queue.dispatchIfCurrent(ticket, monotonicMs(), send) }
+
     private var confirmed = EffectSetting(9, 207, 26)
-    private var pendingBri: Int? = null
     private var lastBriSentAt = 0L
-    private var spdDirty = false
-    private var scaDirty = false
     private var pendingEffectId: Int? = null
     private var pendingDelayedGetAt: Long? = null
     private var lastPollAt = 0L
-    private var heldBrightnessFailure: Int? = null
     private var lastLampId = 0
     private var lastLampSetting = Defaults.EFFECTS[0]
     private var timerDeadlineMs: Long? = null
     private var timerReadPending = false
 
-    val lockUntilMs: Long get() = synchronized(lock) { lockUntil }
-    val isDragging: Boolean get() = synchronized(lock) { dragging }
+    val lockUntilMs: Long get() = synchronized(lock) { edits.values.maxOf { it.holdUntil } }
+    val isDragging: Boolean get() = synchronized(lock) { edits.values.any { it.held } }
     val confirmedSetting: EffectSetting get() = synchronized(lock) { confirmed }
 
     fun addListener(l: (LampState) -> Unit) { synchronized(lock) { listeners.add(l); post { l(state) } } }
@@ -94,29 +115,31 @@ class LampController(
         notifyState()
     }
 
+    private fun invalidateEffect() {
+        queue.cancelOwner(owner)
+        generation++
+        Field.entries.forEach { edits[it] = Edit() }
+        pendingEffectId = null
+        pendingDelayedGetAt = null
+    }
+
     // ---------------------------------------------------------------- connection
 
     fun connect(host: String, port: Int = Protocol.UDP_PORT) {
         synchronized(lock) {
             val now = monotonicMs()
+            invalidateEffect()
+            pendingPowerWrites = 0
             val changed = state.host != host || state.port != port
             if (changed) {
                 timerDeadlineMs = null
                 state = LampState(host = host, port = port, connection = ConnectionState.CONNECTING)
             } else {
-                state = state.copy(connection = ConnectionState.CONNECTING)
+                state = state.copy(connection = ConnectionState.CONNECTING, confirmedPowerOn = null)
             }
             queue.clear()
             timerReadPending = false
-            pendingBri = null
-            spdDirty = false
-            scaDirty = false
-            pendingEffectId = null
-            pendingDelayedGetAt = null
-            dragging = false
-            lockUntil = 0
             lastPollAt = now
-            heldBrightnessFailure = null
             lastLampId = state.currentEffectId
             lastLampSetting = state.effect
             sendGet()
@@ -126,6 +149,8 @@ class LampController(
 
     fun disconnect() {
         synchronized(lock) {
+            invalidateEffect()
+            pendingPowerWrites = 0
             queue.clear()
             timerReadPending = false
             timerDeadlineMs = null
@@ -144,12 +169,19 @@ class LampController(
     /** For a transport which has already associated a packet with this lamp (e.g. a test harness). */
     fun onPacket(raw: String, now: Long = monotonicMs()) {
         synchronized(lock) {
+            if (state.host == null) return
+            val curr = Protocol.parseCurrent(raw)
+            // Do this BEFORE onPacket: a successful ACK pumps the next command synchronously.
+            val external = curr != null && pendingEffectId == null && curr.effectId != state.currentEffectId
+            val resync = external && (queue.hasOwner(owner) || edits.values.any { it.protected(now) })
+            if (external) invalidateEffect()
+            val awaiting = queue.inFlight
             val consumed = queue.onPacket(raw, now)
-            if (!consumed && state.host != null && queue.inFlight?.expect != Expectation.Curr && pendingEffectId == null) {
-                // Unsolicited / late CURR (e.g. a delayed reply to a command that already timed out).
-                val curr = Protocol.parseCurrent(raw)
-                if (curr != null) applyCurr(curr, now)
+            if (!consumed && curr != null && pendingEffectId == null &&
+                (external || awaiting?.expect != Expectation.Curr || awaiting.owner != null)) {
+                applyCurr(curr, now)
             }
+            if (resync) sendGet()
         }
     }
 
@@ -176,27 +208,13 @@ class LampController(
                 }
             }
 
-            if (state.connection == ConnectionState.ONLINE) {
-                // Brightness: at most once per 100 ms, only the latest value. Enqueue only when the queue is
-                // idle, otherwise high-RTT links accumulate a backlog of stale BRIs that replays old brightness
-                // values after release and starves background GET polling.
-                // Writes are fenced while an effect selection is unconfirmed: otherwise a lost EFF would
-                // send BRI/SPD/SCA to the effect the lamp is still showing. Pending edits wait for EFF.
-                if (pendingEffectId == null) {
-                    val pb = pendingBri
-                    if (pb != null && now - lastBriSentAt >= 100L && queue.isIdle) {
-                        pendingBri = null
-                        lastBriSentAt = now
-                        sendBri(pb)
-                    }
-                    if (spdDirty) {
-                        spdDirty = false
-                        sendSpd(state.effect.speed)
-                    }
-                    if (scaDirty) {
-                        scaDirty = false
-                        sendSca(state.effect.scale)
-                    }
+            if (state.connection == ConnectionState.ONLINE && pendingEffectId == null) {
+                for (field in Field.entries) {
+                    val edit = edits.getValue(field)
+                    if (!edit.pending || edit.sent != null) continue
+                    // Coalesce brightness while dragging; leave room for periodic polling.
+                    if (field == Field.BRI && (now - lastBriSentAt < 100L || !queue.isIdle)) continue
+                    sendField(field, edit)
                 }
             }
         }
@@ -223,47 +241,60 @@ class LampController(
         return { raw -> Protocol.parseCurrent(raw)?.let { it.effectId == id && predicate(it) } == true }
     }
 
-    private fun sendBri(value: Int) {
-        val editedId = state.currentEffectId
-        queue.enqueue(
-            LampCommand(
-                text = Commands.brightness(value),
-                expect = Expectation.Curr,
-                label = "BRI",
-                accepts = target { it.brightness == value },
-                onStart = { lastBriSentAt = monotonicMs() },
-                onSuccess = { text -> handleCurrText(text, fromGet = false) },
-                onFailure = { if (pendingEffectId == null && state.currentEffectId == editedId) handleParamFail("BRI", value) },
-            )
-        )
+    private fun EffectSetting.value(field: Field) = when (field) {
+        Field.BRI -> brightness; Field.SPD -> speed; Field.SCA -> scale
     }
 
-    private fun sendSpd(value: Int) {
-        val editedId = state.currentEffectId
-        queue.enqueue(
-            LampCommand(
-                text = Commands.speed(value),
-                expect = Expectation.Curr,
-                label = "SPD",
-                accepts = target { it.speed == value },
-                onSuccess = { text -> handleCurrText(text, fromGet = false) },
-                onFailure = { if (pendingEffectId == null && state.currentEffectId == editedId) handleParamFail("SPD", value) },
-            )
-        )
+    private fun EffectSetting.withField(field: Field, value: Int) = when (field) {
+        Field.BRI -> copy(brightness = value); Field.SPD -> copy(speed = value); Field.SCA -> copy(scale = value)
     }
 
-    private fun sendSca(value: Int) {
-        val editedId = state.currentEffectId
-        queue.enqueue(
-            LampCommand(
-                text = Commands.scale(value),
-                expect = Expectation.Curr,
-                label = "SCA",
-                accepts = target { it.scale == value },
-                onSuccess = { text -> handleCurrText(text, fromGet = false) },
-                onFailure = { if (pendingEffectId == null && state.currentEffectId == editedId) handleParamFail("SCA", value) },
-            )
-        )
+    private fun sendField(field: Field, edit: Edit) {
+        val scope = owner
+        val value = state.effect.value(field)
+        edit.pending = false
+        edit.sent = value
+        val command = when (field) {
+            Field.BRI -> Commands.brightness(value); Field.SPD -> Commands.speed(value); Field.SCA -> Commands.scale(value)
+        }
+        queue.enqueue(LampCommand(
+            text = command, expect = Expectation.Curr, label = field.name, owner = scope,
+            accepts = target { when (field) {
+                Field.BRI -> it.brightness; Field.SPD -> it.speed; Field.SCA -> it.scale
+            } == value },
+            onStart = { if (field == Field.BRI) lastBriSentAt = monotonicMs() },
+            onSuccess = { text ->
+                if (owner == scope) {
+                    edit.sent = null
+                    handleCurrText(text, fromGet = false)
+                }
+            },
+            onFailure = {
+                if (owner == scope) {
+                    edit.sent = null
+                    if (!edit.pending && state.effect.value(field) == value) {
+                        if (edit.held) edit.failedWhileHeld = value else revertField(field, edit)
+                    }
+                }
+            },
+        ))
+    }
+
+    private fun revertField(field: Field, edit: Edit) {
+        edit.holdUntil = 0L
+        update { it.copy(effect = it.effect.withField(field, confirmed.value(field))) }
+        emit(when (field) {
+            Field.BRI -> "Лампа не подтвердила яркость"
+            Field.SPD -> "Лампа не подтвердила скорость"
+            Field.SCA -> "Лампа не подтвердила масштаб"
+        })
+    }
+
+    private fun mergeTruth(truth: EffectSetting, now: Long): EffectSetting {
+        confirmed = truth
+        return Field.entries.fold(truth) { merged, field ->
+            if (edits.getValue(field).protected(now)) merged.withField(field, state.effect.value(field)) else merged
+        }
     }
 
     private fun handleCurrText(text: String, fromGet: Boolean) {
@@ -273,7 +304,7 @@ class LampController(
 
     private fun handleGetFailed() {
         if (state.connection == ConnectionState.ONLINE || state.connection == ConnectionState.CONNECTING) {
-            state = state.copy(connection = ConnectionState.NO_LINK)
+            state = state.copy(connection = ConnectionState.NO_LINK, confirmedPowerOn = null)
             notifyState()
         }
     }
@@ -292,7 +323,8 @@ class LampController(
         }
         var s = state.copy(
             connection = ConnectionState.ONLINE,
-            on = curr.on,
+            on = if (pendingPowerWrites > 0) state.on else curr.on,
+            confirmedPowerOn = curr.on.takeUnless { pendingPowerWrites > 0 },
             buttonEnabled = curr.buttonEnabled,
             timerRunning = curr.timerRunning,
             timer = timer,
@@ -301,92 +333,14 @@ class LampController(
             wifiMode = curr.wifiMode,
         )
 
-        val pending = pendingEffectId
-        if (pending != null) {
-            if (fromSelection && curr.effectId == pending) {
-                val eff = EffectSetting(curr.brightness, curr.speed, curr.scale)
-                pendingEffectId = null
-                // The user may have started dragging before the EFF acknowledgement arrived:
-                // keep those newer local edits, the lamp's values become the confirmed baseline.
-                val newerEdits = dragging || pendingBri != null || spdDirty || scaDirty || now < lockUntil
-                confirmed = eff
-                if (newerEdits) {
-                    s = s.copy(currentEffectId = curr.effectId, allSettings = s.allSettings + (curr.effectId to eff))
-                } else {
-                    pendingBri = null
-                    spdDirty = false
-                    scaDirty = false
-                    dragging = false
-                    lockUntil = 0
-                    s = s.copy(currentEffectId = curr.effectId, effect = eff, allSettings = s.allSettings + (curr.effectId to eff))
-                }
-            }
-            state = s
-            notifyState()
-            return
-        }
-
-        if (curr.effectId != state.currentEffectId) {
-            // Effect changed externally (button or favorites cycle): switch the whole screen once.
-            val eff = EffectSetting(curr.brightness, curr.speed, curr.scale)
-            confirmed = eff
-            pendingBri = null
-            spdDirty = false
-            scaDirty = false
-            dragging = false
-            lockUntil = 0
-            s = s.copy(currentEffectId = curr.effectId, effect = eff, allSettings = s.allSettings + (curr.effectId to eff))
-            state = s
-            notifyState()
-            return
-        }
-
-        val lampEff = EffectSetting(curr.brightness, curr.speed, curr.scale)
-        val locked = dragging || now < lockUntil
-        if (locked) {
-            // Sliders stay put; lamp truth is remembered for reconciliation/revert.
-            confirmed = lampEff
-        } else {
-            val cur = state.effect
-            val merged = EffectSetting(
-                if (lampEff.brightness != cur.brightness) lampEff.brightness else cur.brightness,
-                if (lampEff.speed != cur.speed) lampEff.speed else cur.speed,
-                if (lampEff.scale != cur.scale) lampEff.scale else cur.scale,
-            )
-            confirmed = lampEff
-            s = s.copy(effect = merged, allSettings = s.allSettings + (curr.effectId to lampEff))
+        if (pendingEffectId == null || (fromSelection && curr.effectId == pendingEffectId)) {
+            pendingEffectId = null
+            val truth = lastLampSetting
+            s = s.copy(currentEffectId = curr.effectId, effect = mergeTruth(truth, now),
+                allSettings = s.allSettings + (curr.effectId to truth))
         }
         state = s
         notifyState()
-    }
-
-    private fun handleParamFail(kind: String, sentValue: Int) {
-        val now = monotonicMs()
-        when (kind) {
-            "BRI" -> {
-                if (dragging && pendingBri == null && state.effect.brightness == sentValue) heldBrightnessFailure = sentValue
-                if (pendingBri == null && !dragging && state.effect.brightness == sentValue) {
-                    state = state.copy(effect = state.effect.copy(brightness = confirmed.brightness))
-                    notifyState()
-                    emit("Лампа не подтвердила яркость")
-                }
-            }
-            "SPD" -> {
-                if (!spdDirty && !dragging && state.effect.speed == sentValue) {
-                    state = state.copy(effect = state.effect.copy(speed = confirmed.speed))
-                    notifyState()
-                    emit("Лампа не подтвердила скорость")
-                }
-            }
-            "SCA" -> {
-                if (!scaDirty && !dragging && state.effect.scale == sentValue) {
-                    state = state.copy(effect = state.effect.copy(scale = confirmed.scale))
-                    notifyState()
-                    emit("Лампа не подтвердила масштаб")
-                }
-            }
-        }
-        lockUntil = minOf(lockUntil, now)
     }
 
     // ---------------------------------------------------------------- user actions
@@ -396,7 +350,8 @@ class LampController(
             if (state.connection != ConnectionState.ONLINE) { emit("Нет связи с лампой"); return }
             val prev = state.on
             if (prev == on) return
-            update { it.copy(on = on) }
+            pendingPowerWrites++
+            update { it.copy(on = on, confirmedPowerOn = null) }
             queue.enqueue(
                 LampCommand(
                     text = if (on) Commands.powerOn() else Commands.powerOff(),
@@ -404,9 +359,10 @@ class LampController(
                     label = "POWER",
                     attemptLimit = 1, // During sunrise, the first press only cancels dawn. Do not press again.
                     accepts = { Protocol.parseCurrent(it)?.on == on },
-                    onSuccess = { text -> handleCurrText(text, fromGet = false) },
+                    onSuccess = { text -> pendingPowerWrites--; handleCurrText(text, fromGet = false) },
                     onFailure = {
-                        if (state.on == on) {
+                        pendingPowerWrites--
+                        if (pendingPowerWrites == 0 && state.on == on) {
                             update { it.copy(on = prev) }
                             emit("Лампа не подтвердила питание")
                         }
@@ -420,9 +376,7 @@ class LampController(
     fun selectEffect(id: Int) {
         require(id in 0 until Protocol.EFFECT_COUNT) { "Неверный номер эффекта: $id" }
         synchronized(lock) {
-            // Superseded edits were never sent; do not let them escape across a selection.
-            queue.dropPending(setOf("EFF", "BRI", "SPD", "SCA", "RND_0", "RND_1"))
-            heldBrightnessFailure = null
+            invalidateEffect()
             val eff = state.allSettings[id] ?: Defaults.EFFECTS[id]
             if (state.connection != ConnectionState.ONLINE) {
                 confirmed = eff
@@ -431,18 +385,13 @@ class LampController(
                 return
             }
             pendingEffectId = id
-            dragging = false
-            lockUntil = 0
-            pendingBri = null
-            spdDirty = false
-            scaDirty = false
             confirmed = eff
-            update { it.copy(currentEffectId = id, effect = eff) }
+            state = state.copy(currentEffectId = id, effect = eff)
             queue.enqueue(
                 LampCommand(
                     text = Commands.effect(id),
                     expect = Expectation.Curr,
-                    label = "EFF",
+                    label = "EFF", owner = owner,
                     accepts = { Protocol.parseCurrent(it)?.effectId == id },
                     onSuccess = { text ->
                         val curr = checkNotNull(Protocol.parseCurrent(text))
@@ -456,17 +405,14 @@ class LampController(
                     },
                 )
             )
+            // Subscribers may act synchronously. Register EFF before any dependent work they request.
+            notifyState()
         }
     }
 
     /** The lamp never confirmed the selected effect: drop the queued edits and return to the previous one. */
     private fun revertSelection() {
-        pendingEffectId = null
-        pendingBri = null
-        spdDirty = false
-        scaDirty = false
-        dragging = false
-        lockUntil = 0
+        invalidateEffect()
         confirmed = lastLampSetting
         update { it.copy(currentEffectId = lastLampId, effect = lastLampSetting) }
         emit("Лампа не переключила эффект")
@@ -474,81 +420,36 @@ class LampController(
 
     // sliders ---------------------------------------------------------------
 
-    fun updateBrightness(value: Int) {
-        synchronized(lock) {
-            val v = value.coerceIn(1, 255)
-            val now = monotonicMs()
-            dragging = true
-            lockUntil = now + 1500L
-            heldBrightnessFailure = null
-            pendingBri = v
-            update { it.copy(effect = it.effect.copy(brightness = v)) }
-        }
+    private fun editField(field: Field, value: Int) = synchronized(lock) {
+        val edit = edits.getValue(field)
+        edit.held = true
+        edit.holdUntil = monotonicMs() + 1500L
+        edit.failedWhileHeld = null
+        if (field == Field.BRI) edit.pending = true
+        update { it.copy(effect = it.effect.withField(field, value)) }
     }
 
-    private fun settleHeldBrightness() {
-        val failed = heldBrightnessFailure ?: return
-        heldBrightnessFailure = null
-        if (pendingBri == null && state.effect.brightness == failed && confirmed.brightness != failed) {
-            update { it.copy(effect = it.effect.copy(brightness = confirmed.brightness)) }
-            emit("Лампа не подтвердила яркость")
-        }
+    fun updateBrightness(value: Int) = editField(Field.BRI, value.coerceIn(1, 255))
+    fun updateSpeed(value: Int) = editField(Field.SPD, value.coerceIn(0, 255))
+    fun updateScale(value: Int) = editField(Field.SCA, value.coerceIn(0, 255))
+
+    private fun release(field: Field) {
+        val edit = edits.getValue(field)
+        if (!edit.held) return
+        edit.held = false
+        edit.holdUntil = monotonicMs() + 1500L
+        val value = state.effect.value(field)
+        if (edit.failedWhileHeld == value && !edit.pending) revertField(field, edit)
+        else if (field != Field.BRI) edit.pending = true
+        edit.failedWhileHeld = null
     }
 
-    fun commitBrightness() {
-        synchronized(lock) {
-            dragging = false
-            settleHeldBrightness()
-            lockUntil = monotonicMs() + 1500L
-        }
-    }
+    fun commitBrightness() = synchronized(lock) { release(Field.BRI) }
+    fun commitSpeed() = synchronized(lock) { release(Field.SPD) }
+    fun commitScale() = synchronized(lock) { release(Field.SCA) }
 
-    fun updateSpeed(value: Int) {
-        synchronized(lock) {
-            val v = value.coerceIn(0, 255)
-            val now = monotonicMs()
-            dragging = true
-            lockUntil = now + 1500L
-            update { it.copy(effect = it.effect.copy(speed = v)) }
-        }
-    }
-
-    fun commitSpeed() {
-        synchronized(lock) {
-            dragging = false
-            lockUntil = monotonicMs() + 1500L
-            spdDirty = true
-        }
-    }
-
-    fun updateScale(value: Int) {
-        synchronized(lock) {
-            val v = value.coerceIn(0, 255)
-            val now = monotonicMs()
-            dragging = true
-            lockUntil = now + 1500L
-            update { it.copy(effect = it.effect.copy(scale = v)) }
-        }
-    }
-
-    fun commitScale() {
-        synchronized(lock) {
-            dragging = false
-            lockUntil = monotonicMs() + 1500L
-            scaDirty = true
-        }
-    }
-
-    /** Generic commit when the UI does not distinguish which slider was released. */
-    fun commitSliders() {
-        synchronized(lock) {
-            dragging = false
-            settleHeldBrightness()
-            lockUntil = monotonicMs() + 1500L
-            if (state.effect.speed != confirmed.speed) spdDirty = true
-            if (state.effect.scale != confirmed.scale) scaDirty = true
-        }
-    }
+    /** Generic release touches only fields for which the UI actually delivered an edit. */
+    fun commitSliders() = synchronized(lock) { Field.entries.forEach(::release) }
 
     // settings & other features -------------------------------------------
 
@@ -571,20 +472,9 @@ class LampController(
         if (map.isEmpty()) return
         val now = monotonicMs()
         val curId = state.currentEffectId
-        val locked = dragging || now < lockUntil
         var s = state.copy(allSettings = state.allSettings + map)
         val lampCur = map[curId]
-        if (lampCur != null && !locked && pendingEffectId == null) {
-            confirmed = lampCur
-            val cur = s.effect
-            s = s.copy(
-                effect = EffectSetting(
-                    if (lampCur.brightness != cur.brightness) lampCur.brightness else cur.brightness,
-                    if (lampCur.speed != cur.speed) lampCur.speed else cur.speed,
-                    if (lampCur.scale != cur.scale) lampCur.scale else cur.scale,
-                )
-            )
-        }
+        if (lampCur != null) s = s.copy(effect = mergeTruth(lampCur, now))
         state = s
         notifyState()
     }
@@ -596,7 +486,7 @@ class LampController(
                 LampCommand(
                     text = Commands.resetToDefaults(),
                     expect = Expectation.Curr,
-                    label = "RND_0",
+                    label = "RND_0", owner = owner,
                     accepts = target { it.speed == Defaults.EFFECTS[it.effectId].speed && it.scale == Defaults.EFFECTS[it.effectId].scale },
                     onSuccess = { text -> handleCurrText(text, fromGet = false) },
                     onFailure = { emit("Лампа не сбросила настройки") },
@@ -612,7 +502,7 @@ class LampController(
                 LampCommand(
                     text = Commands.randomSettings(),
                     expect = Expectation.Echo(Commands.randomSettings()),
-                    label = "RND_1",
+                    label = "RND_1", owner = owner,
                     attemptLimit = 1,
                     onSuccess = { pendingDelayedGetAt = monotonicMs() + 300L },
                     onFailure = { pendingDelayedGetAt = monotonicMs() + 300L; emit("Лампа не подтвердила случайные настройки") },
@@ -656,6 +546,7 @@ class LampController(
 
     fun sendText(text: String, onAccepted: (() -> Unit)? = null) {
         synchronized(lock) {
+            if (!textTickerSafe) { emit("Отправка текста отключена для прошивки v2.87in1"); return }
             val cmd = try { Commands.text(text) } catch (e: IllegalArgumentException) { emit(e.message ?: "Нельзя отправить этот текст"); return }
             if (state.connection != ConnectionState.ONLINE) { emit("Нет связи с лампой"); return }
             queue.enqueue(
@@ -805,12 +696,13 @@ class LampController(
     }
 
     /**
-     * Sends an echo-expected command (drawing, text) through the same single queue.
+     * Sends a validated drawing command through the same single queue.
      * [urgent] puts it ahead of pending commands (still behind the one in flight), e.g. DRAWOFF must not wait
      * behind a long drawing batch.
      */
     fun sendEchoCommand(cmd: String, label: String, onFailureMessage: String = "Лампа не ответила", onSuccess: (() -> Unit)? = null, onFailure: (() -> Unit)? = null, urgent: Boolean = false, attempts: Int? = null) {
         synchronized(lock) {
+            require(CommandGuard.isDrawingCommand(cmd)) { "Разрешены только команды рисования" }
             val c = LampCommand(
                 text = cmd,
                 expect = Expectation.Echo(cmd),

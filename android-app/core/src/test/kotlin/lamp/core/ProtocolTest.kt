@@ -156,7 +156,7 @@ class ProtocolTest {
     @Test fun forbiddenCommandsAndServiceTextsAreBlocked() {
         assertTrue(CommandGuard.isForbiddenCommand("LIST3"))
         assertTrue(CommandGuard.isForbiddenCommand("GBR100"))
-        assertFalse(CommandGuard.isForbiddenCommand("LIST2"))
+        assertTrue(CommandGuard.isForbiddenCommand("LIST2"))
         assertFalse(CommandGuard.isForbiddenCommand("SETS2"))
         for (prefix in listOf("time=07:25 4", "alarm3=on", "dawn=30", "timer=off", "random=on", "reset=wifi", "esp_mode=0", "Alarm4=07:00")) {
             assertNotNull("must block $prefix", CommandGuard.textBlockReason(prefix))

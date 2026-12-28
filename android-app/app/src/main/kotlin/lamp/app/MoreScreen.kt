@@ -17,7 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -100,6 +99,9 @@ private fun LampSettings(vm: AppViewModel) {
         Modifier.fillMaxWidth().background(cs.surface, RoundedCornerShape(12.dp)).padding(14.dp),
         color = cs.onSurface,
     )
+    vm.pendingDrawingExits.sorted().forEach { address ->
+        TextButton(onClick = { vm.connectTo(address) }) { Text("Проверить выход из рисования: $address") }
+    }
     ActionButton(
         "Найти лампу", onClick = { searched = true; vm.discover() },
         modifier = Modifier.alpha(if (vm.discovering) 0.5f else 1f), enabled = !vm.discovering,
@@ -126,39 +128,14 @@ private fun LampSettings(vm: AppViewModel) {
 
 @Composable
 private fun TickerSettings(vm: AppViewModel) {
-    val bytes = remember(vm.tickerText) { vm.tickerText.toByteArray(Charsets.UTF_8).size }
-    val canSend = vm.tickerText.isNotBlank()
-    var confirmLong by rememberSaveable { mutableStateOf(false) }
     SectionTitle("Бегущая строка")
     OutlinedTextField(
         value = vm.tickerText, onValueChange = { vm.tickerText = it }, modifier = Modifier.fillMaxWidth(),
-        label = { Text("Текст для лампы") }, minLines = 2, maxLines = 4,
+        label = { Text("Текст для предпросмотра") }, minLines = 2, maxLines = 4,
     )
-    MoreHint("$bytes байт")
-    if (bytes > 12) {
-        MoreHint("Лампа хранит только 12 байт — примерно 6 русских букв. Длинный текст может сбить её с толку.")
-    }
-    ActionButton(
-        "Отправить строку", onClick = {
-            if (bytes > 12 && !vm.textWarningShown) confirmLong = true else vm.sendTickerText()
-        },
-        modifier = Modifier.alpha(if (canSend) 1f else 0.5f), enabled = canSend, primary = true,
-    )
-    if (confirmLong) {
-        AlertDialog(
-            onDismissRequest = { confirmLong = false },
-            title = { Text("Длинный текст") },
-            text = { Text("В памяти лампы для строки отведено 12 байт. Более длинный текст может нарушить её работу. Отправить всё равно?") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmLong = false
-                    vm.markTextWarningShown()
-                    vm.sendTickerText()
-                }) { Text("Отправить") }
-            },
-            dismissButton = { TextButton(onClick = { confirmLong = false }) { Text("Отмена") } },
-        )
-    }
+    if (vm.tickerText.length > MAX_PREVIEW_CHARS) MoreHint("В предпросмотре видны первые $MAX_PREVIEW_CHARS знаков.")
+    MoreHint("Текст виден только в предпросмотре. Отправка на лампу отключена: в прошивке v2.87in1 даже короткая строка может повредить память.")
+    ActionButton("Отправить строку", onClick = {}, enabled = false, primary = true)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -214,7 +191,10 @@ private fun AlarmSettings(vm: AppViewModel) {
 private fun TimerSettings(vm: AppViewModel) {
     val lamp = vm.lamp
     val timer = lamp.timer
-    SectionTitle("Таймер выключения")
+    val power = lamp.confirmedPowerOn.takeIf { lamp.connection == ConnectionState.ONLINE }
+    val copy = TimerWording.forPower(power)
+    SectionTitle(copy.title)
+    MoreHint(copy.hint)
     when {
         lamp.timerRunning -> {
             if (timer == null) MoreHint("Таймер включён. Уточняем оставшееся время…")
@@ -226,7 +206,7 @@ private fun TimerSettings(vm: AppViewModel) {
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         moreTimers.forEach { (label, seconds, option) ->
-            PillButton(label, selected = false, onClick = { vm.controller.setTimer(seconds, option) })
+            PillButton("${copy.action} через $label", selected = false, onClick = { vm.controller.setTimer(seconds, option) })
         }
     }
     ActionButton("Обновить", onClick = vm.controller::refreshTimer)

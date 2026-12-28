@@ -3,6 +3,22 @@ package lamp.app
 import lamp.core.protocol.ColorOrder
 import lamp.core.protocol.Commands
 
+/** The journal changes only after a successful durable save. A failed delete is safe to retry. */
+internal class DrawingExitJournal(initial: Set<String>, private val save: (Set<String>) -> Boolean) {
+    var entries = initial.toSet()
+        private set
+
+    fun mark(key: String) = replace(entries + key)
+    fun clear(key: String) = replace(entries - key)
+
+    private fun replace(next: Set<String>): Boolean {
+        if (next == entries) return true
+        if (!save(next)) return false
+        entries = next
+        return true
+    }
+}
+
 /** A single acknowledged drawing stream. A session generation fences late UDP callbacks on every edge. */
 internal class DrawingStream(
     private val send: (String, String, (Boolean) -> Unit) -> Unit,
@@ -10,11 +26,15 @@ internal class DrawingStream(
     private val sendOff: ((Boolean) -> Unit) -> Unit,
     private val failed: (String) -> Unit,
     private val activeChanged: (Boolean) -> Unit,
+    private val journal: DrawingExitJournal,
+    private val pendingChanged: (Set<String>) -> Unit = {},
 ) {
     private var generation = 0L
     private var started = false
     private var active = false
     private var busy = false
+    private var endpoint: String? = null
+    private var ownsDrawingMark = false
     private var needsOff = false
     private var offInFlight = false
     private var offToken = 0L
@@ -31,7 +51,7 @@ internal class DrawingStream(
     }
 
     fun enter() {
-        if (switchWhenOff != null) return
+        if (endpoint == null || switchWhenOff != null) return
         if (started) return
         started = true
         ++generation
@@ -39,6 +59,15 @@ internal class DrawingStream(
     }
 
     private fun requestOn() {
+        val key = endpoint ?: return
+        // A crash even between send and acknowledgement must leave a recoverable exit for this lamp.
+        if (!journal.mark(key)) {
+            stopWork()
+            failed("Не удалось сохранить адрес лампы для выхода из рисования. Режим не включён")
+            return
+        }
+        ownsDrawingMark = true
+        publishPending()
         val gen = generation
         send(Commands.drawOn(), "DRAWON") { ok ->
             if (generation == gen && started) {
@@ -52,8 +81,7 @@ internal class DrawingStream(
         }
     }
 
-    fun leave() {
-        if (!started) return
+    private fun stopWork() {
         ++generation
         started = false
         active = false
@@ -63,49 +91,60 @@ internal class DrawingStream(
         cancelBatch?.invoke()
         cancelBatch = null
         batch = false
+    }
+
+    private fun publishPending() {
+        val key = endpoint
+        pendingChanged(if (ownsDrawingMark && key != null) journal.entries - key else journal.entries)
+    }
+
+    fun leave() {
+        if (!started) return
+        stopWork()
         dropPending()
+        ownsDrawingMark = false
+        publishPending()
         needsOff = true
         retryOff()
     }
 
-    /** On a new endpoint never apply a callback or retry belonging to the previous one. */
-    fun forgetEndpoint() {
-        ++generation
-        started = false
-        active = false
-        activeChanged(false)
-        busy = false
-        jobs.clear()
-        cancelBatch?.invoke()
-        cancelBatch = null
-        batch = false
-        switchWhenOff = null
-        needsOff = false
-        offInFlight = false
+    /** Bind after draining the old link. Its debt survives both endpoint changes and process death. */
+    fun bindEndpoint(key: String?) {
         ++offToken
+        offInFlight = false
+        switchWhenOff = null
+        stopWork()
+        ownsDrawingMark = false
+        endpoint = key
+        needsOff = key != null && key in journal.entries
+        publishPending()
+    }
+
+    /** Retain the existing connection safety OFF, using the same ordered acknowledgement path. */
+    fun onConnect() {
+        if (endpoint == null || started) return
+        needsOff = true
+        retryOff()
     }
 
     fun retryOff() {
+        val key = endpoint ?: return
         if (!needsOff || offInFlight) return
         val token = ++offToken
         offInFlight = true
-        sendOff { ok ->
-            if (offToken == token) {
+        sendOff { ack ->
+            if (offToken == token && endpoint == key && offInFlight) {
                 offInFlight = false
-                needsOff = !ok
-                if (!ok) failed("Лампа не подтвердила выход из режима рисования")
+                val confirmed = ack && journal.clear(key)
+                needsOff = !confirmed
+                publishPending()
+                if (!ack) failed("Лампа не подтвердила выход из режима рисования")
+                else if (!confirmed) failed("Не удалось сохранить подтверждение выхода. Повторим проверку")
                 val change = switchWhenOff
                 switchWhenOff = null
                 if (change != null) change()
-                else if (started && ok) requestOn()
-                else if (started) {
-                    // Do not queue DRAWON behind an unconfirmed exit. The local canvas stays available.
-                    ++generation
-                    started = false; active = false
-                    activeChanged(false)
-                    jobs.clear()
-                    cancelBatch?.invoke(); cancelBatch = null; batch = false
-                }
+                else if (started && confirmed) requestOn()
+                else if (started) stopWork()
             }
         }
     }

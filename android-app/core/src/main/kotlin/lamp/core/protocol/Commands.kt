@@ -2,22 +2,66 @@ package lamp.core.protocol
 
 class ForbiddenCommandException(message: String) : IllegalArgumentException(message)
 
-/**
- * Firmware traps from parsing.ino:
- *  - LIST3 makes the lamp reset all 87 effects to factory defaults and persist them;
- *  - GBR overwrites brightness of all effects;
- *  - TXT-<text> whose text starts with a service prefix is executed as a service command.
- */
+/** Only complete, canonical app packets may reach the firmware's permissive parser. */
 object CommandGuard {
-    private val FORBIDDEN_PREFIXES = listOf("LIST3", "GBR")
+    private val fixed = setOf(
+        "P_ON", "P_OFF", "SETS2", "RND_0", "RND_1", "RND_ON", "RND_OFF",
+        "ALM_GET", "TMR_GET", "TMR_SET 0 1 0", "FAV_GET", "BTN ON", "BTN OFF", "DISCOVER",
+    )
     private val SERVICE_TEXT_PREFIXES = listOf(
         "time=", "alarm", "dawn=", "timer=", "random=", "reset=", "esp_mode=",
     )
 
-    fun isForbiddenCommand(command: String): Boolean {
-        val c = command.trim().uppercase()
-        return FORBIDDEN_PREFIXES.any { c.startsWith(it) }
+    // Round-trip enforces ASCII decimal, without a sign, leading zeroes or ignored suffix.
+    private fun String.uint(max: Long, min: Long = 0): Boolean {
+        val value = toLongOrNull() ?: return false
+        return value in min..max && this == value.toString()
     }
+
+    private fun String.bit(): Boolean = this == "0" || this == "1"
+
+    /** A caller-provided echo label is not authority to send other command families. */
+    fun isDrawingCommand(packet: String): Boolean {
+        if (packet == "DRAWON" || packet == "DRAWOFF" || packet == "CLR") return true
+        if (packet.length > Protocol.MAX_PACKET_BYTES) return false
+        if (!packet.startsWith("DRW;") && !packet.startsWith("COL;")) return false
+        val args = packet.split(';')
+        return when (args[0]) {
+            "DRW" -> args.size == 3 && args[1].uint(15) && args[2].uint(15)
+            "COL" -> args.size == 4 && args.drop(1).all { it.uint(255) }
+            else -> false
+        }
+    }
+
+    private fun allowed(packet: String): Boolean {
+        // Every allowed packet is ASCII. Reject oversize input before splitting or parsing it.
+        if (packet.length > Protocol.MAX_PACKET_BYTES) return false
+        return when {
+            packet in fixed || isDrawingCommand(packet) -> true
+            packet.startsWith("GET ") -> packet.substring(4).uint(Long.MAX_VALUE)
+            packet.startsWith("EFF") -> packet.substring(3).uint((Protocol.EFFECT_COUNT - 1).toLong())
+            packet.startsWith("BRI") -> packet.substring(3).uint(255, min = 1)
+            packet.startsWith("SPD") || packet.startsWith("SCA") -> packet.substring(3).uint(255)
+            packet.startsWith("DAWN") -> packet.substring(4).uint(9, min = 1)
+            packet.startsWith("ALM_SET") -> {
+                val args = packet.substring(7).split(' ')
+                args.size == 2 && args[0].uint(7, min = 1) &&
+                    (args[1] == "ON" || args[1] == "OFF" || args[1].uint(1439))
+            }
+            packet.startsWith("TMR_SET 1 ") -> {
+                val args = packet.removePrefix("TMR_SET 1 ").split(' ')
+                args.size == 2 && args[0].uint(9) && args[1].uint(Int.MAX_VALUE.toLong())
+            }
+            packet.startsWith("FAV_SET ") -> {
+                val args = packet.removePrefix("FAV_SET ").split(' ')
+                args.size == 4 + Protocol.EFFECT_COUNT && args[0].bit() &&
+                    args[1].uint(65535) && args[2].uint(65535) && args.drop(3).all { it.bit() }
+            }
+            else -> false // Includes all LIST, GBR and TXT variants, irrespective of firmware spelling.
+        }
+    }
+
+    fun isForbiddenCommand(command: String): Boolean = !allowed(command)
 
     /** Returns a human-readable reason if [text] must not be sent as a plain running-text line, else null. */
     fun textBlockReason(text: String): String? {
@@ -29,17 +73,14 @@ object CommandGuard {
     }
 
     fun checkPacket(packet: String): String? {
-        if (isForbiddenCommand(packet)) return "Команда ${packet.take(8)} запрещена"
-        val bytes = packet.toByteArray(Charsets.UTF_8).size
-        if (bytes > Protocol.MAX_PACKET_BYTES) return "Слишком длинная команда: $bytes байт (максимум ${Protocol.MAX_PACKET_BYTES})"
-        return null
+        return if (allowed(packet)) null else "Команда не входит в список разрешённых"
     }
 }
 
 enum class ColorOrder { RBG, RGB }
 
 object Commands {
-    const val TEXT_MAX_BYTES = 120
+    const val MAX_TEXT_BYTES = 12
 
     fun get(localEpochSeconds: Long): String = "GET $localEpochSeconds"
     fun powerOn(): String = "P_ON"
@@ -95,15 +136,13 @@ object Commands {
 
     fun button(on: Boolean): String = if (on) "BTN ON" else "BTN OFF"
 
-    /** Running text line. Throws if the text would be taken as a service command. */
+    /** Constructs a short payload, not permission to send it. TXT is unsafe even when short on v2.87in1. */
     fun text(text: String): String {
         CommandGuard.textBlockReason(text)?.let { throw ForbiddenCommandException(it) }
-        val packet = "TXT-$text"
-        val bytes = packet.toByteArray(Charsets.UTF_8).size
-        if (bytes > Protocol.MAX_PACKET_BYTES) {
-            throw ForbiddenCommandException("Текст не помещается в один пакет ($bytes байт)")
+        if (text.length > MAX_TEXT_BYTES || text.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES) {
+            throw ForbiddenCommandException("Текст длиннее $MAX_TEXT_BYTES байт в UTF-8")
         }
-        return packet
+        return "TXT-$text"
     }
 
     fun drawOn(): String = "DRAWON"

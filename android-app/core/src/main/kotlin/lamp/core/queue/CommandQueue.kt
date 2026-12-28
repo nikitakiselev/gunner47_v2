@@ -12,6 +12,9 @@ sealed interface Expectation {
     data object Sets : Expectation
 }
 
+/** Local ownership only: the firmware's parameter packets have no effect-id field. */
+data class EffectOwner(val id: Int, val generation: Long)
+
 data class LampCommand(
     val text: String,
     val expect: Expectation,
@@ -23,6 +26,7 @@ data class LampCommand(
     val accepts: ((String) -> Boolean)? = null,
     val timeoutOverrideMs: Long? = null,
     val attemptLimit: Int? = null,
+    val owner: EffectOwner? = null,
 )
 
 /**
@@ -32,8 +36,25 @@ data class LampCommand(
 class CommandQueue(
     val timeoutMs: Long = 400L,
     val maxAttempts: Int = 3,
+    private val deferredSend: Boolean = false,
     private val send: (String) -> Unit,
 ) {
+    /** Identity for one attempt. The asynchronous transport must claim it before socket I/O. */
+    class DispatchTicket internal constructor()
+    var dispatchTicket: DispatchTicket? = null
+        private set
+    private var dispatched = false
+
+    internal fun dispatchIfCurrent(ticket: DispatchTicket, now: Long, sendNow: () -> Unit): Boolean {
+        if (ticket !== dispatchTicket || dispatched) return false
+        val cmd = current ?: return false
+        lastSentAt = now
+        dispatched = true
+        recordTransmit(cmd)
+        sendNow()
+        return true
+    }
+
     private val pending = ArrayDeque<LampCommand>()
     private var current: LampCommand? = null
     private var attempts = 0
@@ -79,7 +100,20 @@ class CommandQueue(
         return before - pending.size
     }
 
+    internal fun hasOwner(owner: EffectOwner) =
+        current?.owner == owner || pending.any { it.owner == owner }
+
+    /** Revoke obsolete work without running failure callbacks or starting the next command. */
+    internal fun cancelOwner(owner: EffectOwner) {
+        pending.removeAll { it.owner == owner }
+        if (current?.owner == owner) {
+            current = null
+            dispatchTicket = null
+        }
+    }
+
     fun clear() {
+        dispatchTicket = null
         pending.clear()
         current = null
         attempts = 0
@@ -92,13 +126,20 @@ class CommandQueue(
             startNext(now)
             return
         }
-        if (now - lastSentAt >= (current!!.timeoutOverrideMs ?: timeoutMs)) {
-            if (attempts < (current!!.attemptLimit ?: maxAttempts)) {
+        val command = checkNotNull(current)
+        val timeout = command.timeoutOverrideMs ?: timeoutMs
+        val limit = command.attemptLimit ?: maxAttempts
+        // Work waiting on the sender is not a UDP attempt. Give it a bounded dispatch window;
+        // after physical send, a full reply timeout starts at the socket boundary.
+        val deadline = if (dispatched) timeout else timeout * limit
+        if (now - lastSentAt >= deadline) {
+            if (dispatched && attempts < limit) {
                 attempts++
                 lastSentAt = now
                 transmit(current!!)
             } else {
                 val failed = current!!
+                dispatchTicket = null
                 current = null
                 totalFailures++
                 record(this.failed, failed.text)
@@ -109,6 +150,7 @@ class CommandQueue(
     }
 
     private fun startNext(now: Long) {
+        if (current != null) return
         val next = pending.removeFirstOrNull() ?: return
         current = next
         attempts = 1
@@ -119,15 +161,22 @@ class CommandQueue(
     }
 
     private fun transmit(cmd: LampCommand) {
+        dispatchTicket = DispatchTicket()
+        dispatched = !deferredSend
+        if (dispatched) recordTransmit(cmd)
+        send(cmd.text)
+    }
+
+    private fun recordTransmit(cmd: LampCommand) {
         cmd.onStart?.invoke()
         totalTransmits++
         record(sent, cmd.text)
-        send(cmd.text)
     }
 
     /** Feeds an incoming datagram; returns true if it completed the in-flight command. */
     fun onPacket(raw: String, now: Long): Boolean {
         val cmd = current ?: return false
+        if (!dispatched) return false
         val text = raw.trim()
         if (text.isEmpty()) return false
         val ok = when (val e = cmd.expect) {
@@ -162,6 +211,7 @@ class CommandQueue(
 
     private fun complete(cmd: LampCommand, text: String, now: Long) {
         current = null
+        dispatchTicket = null
         cmd.onSuccess?.invoke(text)
         startNext(now)
     }
