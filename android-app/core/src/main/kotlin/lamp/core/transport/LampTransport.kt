@@ -6,6 +6,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.logging.Logger
 
 /** Transport abstraction: real UDP socket on JVM/Android, or in-memory fake in tests. */
 interface LampTransport : Closeable {
@@ -19,6 +20,8 @@ interface LampTransport : Closeable {
  * Single UDP socket used for both sending and receiving, because the lamp replies to the sender address/port.
  */
 class UdpLampTransport : LampTransport {
+    private val logger = Logger.getLogger(UdpLampTransport::class.java.name)
+
     private val socket = DatagramSocket(null).apply {
         reuseAddress = true
         broadcast = true
@@ -37,16 +40,26 @@ class UdpLampTransport : LampTransport {
         running = true
         thread = Thread({
             val buf = ByteArray(2048)
-            while (running) {
-                try {
+            try {
+                while (running) {
                     val pkt = DatagramPacket(buf, buf.size)
-                    socket.receive(pkt)
+                    try {
+                        socket.receive(pkt)
+                    } catch (e: Exception) {
+                        // Closing the socket normally unblocks receive. Unexpected errors end this
+                        // receive loop rather than repeatedly logging on a broken socket.
+                        if (running) reportFailure("receive", e)
+                        break
+                    }
                     val text = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
-                    listener?.invoke(text, pkt.address.hostAddress, pkt.port)
-                } catch (_: java.net.SocketException) {
-                    if (!running) break
-                } catch (_: Throwable) {
+                    try {
+                        listener?.invoke(text, pkt.address.hostAddress, pkt.port)
+                    } catch (e: Exception) {
+                        if (running || e !is InterruptedException) reportFailure("listener", e)
+                    }
                 }
+            } finally {
+                running = false
             }
         }, "lamp-udp-rx").apply { isDaemon = true; start() }
     }
@@ -62,18 +75,25 @@ class UdpLampTransport : LampTransport {
         try {
             val pkt = DatagramPacket(bytes, bytes.size, InetAddress.getByName("255.255.255.255"), port)
             socket.send(pkt)
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            reportFailure("broadcast LAN", e)
         }
         try {
             val lo = DatagramPacket(bytes, bytes.size, InetAddress.getByName("127.0.0.1"), port)
             socket.send(lo)
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            reportFailure("broadcast loopback", e)
         }
+    }
+
+    private fun reportFailure(operation: String, error: Exception) {
+        // Report the failure type, not packet contents, remote addresses or exception messages.
+        logger.warning("UDP $operation failed (${error.javaClass.simpleName})")
     }
 
     override fun close() {
         running = false
-        try { socket.close() } catch (_: Throwable) {}
+        socket.close()
         thread?.interrupt()
     }
 }
