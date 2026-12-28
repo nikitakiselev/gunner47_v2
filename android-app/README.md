@@ -22,13 +22,15 @@
 
 ## Сборка
 
-Нужны JDK 17+ (проверено на JDK 21), Android SDK 35 и build-tools 35.0.0, Gradle 8.11.1. Первый прогон — онлайн (скачать зависимости AndroidX/Compose), затем можно `--offline`.
+Нужны JDK 21, Android SDK 35 и build-tools 35.0.0. Gradle Wrapper в `android-app/` использует Gradle 8.11.1: отдельно устанавливать Gradle не требуется. Первый прогон — онлайн (Wrapper и зависимости AndroidX/Compose), затем с заполненным кэшем можно использовать `--offline`.
 
 ```bash
 export JAVA_HOME="/path/to/jdk-21"
 export ANDROID_HOME="/path/to/android-sdk"
-gradle :core:test :emulator:test :app:testDebugUnitTest :app:assembleDebug
+./gradlew --no-daemon :core:test :emulator:test :app:testDebugUnitTest :app:assembleDebug
 ```
+
+На Windows из PowerShell используйте `./gradlew.bat` вместо `./gradlew`. GitHub Actions выполняет эту же сборку и тесты на Ubuntu с JDK 21.
 
 Результат: `app/build/outputs/apk/debug/app-debug.apk`.
 
@@ -46,13 +48,13 @@ keyPassword=...
 ```
 
 ```bash
-gradle :app:assembleRelease
+./gradlew :app:assembleRelease
 ```
 
 ## Эмулятор лампы
 
 ```bash
-gradle :emulator:installDist
+./gradlew :emulator:installDist
 java -cp "emulator/build/install/emulator/lib/*" lamp.emulator.MainKt \
   --port 8888 --bind 0.0.0.0 --delay 30 --loss 5 --seed 7
 ```
